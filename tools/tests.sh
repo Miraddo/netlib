@@ -58,6 +58,67 @@ padded6='00 11 22 33 44 55 aa bb cc dd ee ff 86 dd 60 00 00 00 00 0c 11 40 20 01
          b8 00 00 00 00 00 00 00 00 00 00 00 01 20 01 0d b8 00 00 00 00 00 00 00 00
          00 00 00 02 13 88 00 35 00 0c cb dd 61 62 63 64 00 00 00 00 00 00'
 
+# Packets that announce no payload, with padding behind them.
+empty4='45 00 00 14 00 01 00 00 40 06 f8 ca c0 a8 00 01 c0 a8 00 c7 00 00 00 00
+        00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'
+empty6='60 00 00 00 00 00 11 40 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 01
+        20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00'
+
+# Udp lengths that end before the packet does, after it, and inside the header.
+udpshort='45 00 00 26 00 01 00 00 40 11 f8 ad c0 a8 00 01 c0 a8 00 c7 13 88 00
+          35 00 0c 6a 27 61 62 63 64 65 78 74 72 61 21'
+udplong='45 00 00 20 00 01 00 00 40 11 f8 b3 c0 a8 00 01 c0 a8 00 c7 13 88 00 35
+         00 63 12 34 61 62 63 64'
+udptiny='45 00 00 20 00 01 00 00 40 11 f8 b3 c0 a8 00 01 c0 a8 00 c7 13 88 00 35
+         00 03 12 34 61 62 63 64'
+
+# A udp payload that sums up to zero, which goes out as ffff, with a wrong
+# checksum in place of that.
+udpzero='45 00 00 1e 00 01 00 00 40 11 f8 b5 c0 a8 00 01 c0 a8 00 c7 13 88 00 35
+         00 0a 12 34 6a 04'
+
+# An ip header whose checksum the network card was left to fill in.
+offload='45 00 00 20 00 01 00 00 40 11 00 00 c0 a8 00 01 c0 a8 00 c7 13 88 00 35
+         00 0c a5 39 61 62 63 64'
+
+# A spanning tree frame, which has a length of 38 where the ethertype would be.
+stp='01 80 c2 00 00 00 aa bb cc dd ee ff 00 26 42 42 03 00 00 00 00 00 00 00 00
+     00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 14 00 02 00
+     0f 00 00 00 00 00 00 00 00 00'
+
+# Udp still on its way to 192.168.0.199 along a loose source route, and to
+# 2001:db8::2 through a source route and through segment routing. The checksums
+# are right for the final destination, not for the one in the ip header.
+enroute4='47 00 00 28 00 01 00 00 40 11 b7 49 c0 a8 00 01 0a 00 00 09 83 07 04
+          c0 a8 00 c7 00 13 88 00 35 00 0c a5 39 61 62 63 64'
+enroute6='60 00 00 00 00 24 2b 40 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00
+          01 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 aa aa 11 02 00 01 00 00
+          00 00 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 02 13 88 00 35 00
+          0c cb dd 61 62 63 64'
+segments6='60 00 00 00 00 34 2b 40 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00
+           01 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 aa aa 11 04 04 01 01 00
+           00 00 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 02 20 01 0d b8 00
+           00 00 00 00 00 00 00 00 00 aa aa 13 88 00 35 00 0c cb dd 61 62 63 64'
+
+# The source route again, used up, so the ip header has the real destination,
+# and with a routing type that does not exist.
+arrived6='60 00 00 00 00 24 2b 40 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00
+          01 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 02 11 02 00 00 00 00
+          00 00 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 aa aa 13 88 00 35 00
+          0c cb dd 61 62 63 64'
+unknown6='60 00 00 00 00 24 2b 40 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00
+          01 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 aa aa 11 02 09 01 00 00
+          00 00 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 02 13 88 00 35 00
+          0c cb dd 61 62 63 64'
+
+# The first and the last fragment of a udp datagram over ipv6.
+frag6='60 00 00 00 00 18 2c 40 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 01
+       20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 02 11 00 00 01 00 00 00 07
+       13 88 00 35 00 14 12 34 61 62 63 64 65 66 67 68'
+rest6='60 00 00 00 00 0c 2c 40 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 01
+       20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 02 11 00 00 10 00 00 00 07
+       72 65 73 74'
+
 # Two packets the way "tcpdump -X" prints them, one with an option that "-vv"
 # dumps by itself, and the first packet again the way hexdump -C and wireshark
 # do. The ascii columns hold hex digits on purpose.
@@ -196,6 +257,7 @@ lacks 'ascii is not data'    "$tcpdump"        'trailing bytes'   "$dump" -q
 has 'ip header recognised'   "$tcpdump"        'checksum         : 0x4867 (valid)' "$dump" -q
 lacks 'no ethernet assumed'  "$tcpdump"        'Ethernet'         "$dump" -q
 has 'layer can be forced'    "$tcpdump"        'Ethernet II'      "$dump" -q -l eth
+has 'ip checksum offload'    "$offload"        '0x0000 (invalid, expected 0xf8b3)' "$dump" -q
 has 'tcpdump -vv'            "$verbose"        'length           : 72 bytes' "$checksum"
 has 'hexdump -C'             "$hexdump"        'length           : 38 bytes' "$checksum"
 has 'wireshark'              "$wireshark"      'length           : 38 bytes' "$checksum"
@@ -219,6 +281,10 @@ has 'padding is not payload' "$padded4" 'trailing bytes   : 14'              "$d
 has 'payload stops at length' "$padded4" 'payload          : 4 bytes'        "$dump" -q
 has 'first fragment noted'   "$frag1" 'first of several'                     "$dump" -q
 has 'fragment not verified'  "$frag1" 'checksum         : 0x0000 (not verified)' "$dump" -q
+lacks 'ipv4 without payload' "$empty4" 'source port'                         "$dump" -q -l ip
+has 'source route checksum'  "$enroute4" 'checksum         : 0xa539 (valid)' "$dump" -q -l ip
+has 'wrong ip version'       "5${empty4#4}" 'version          : 5 (invalid'  "$dump" -q -l ip
+has 'expected checksum'      "$rfc1071_zeroed" '0x0000 (invalid, expected 0xb861)' "$dump" -q -l ip
 
 printf 'tcp\n'
 has 'tcp ports'              "$syn" 'destination port : 80'                "$dump" -q
@@ -230,11 +296,25 @@ has 'option timestamps'      "$syn" 'timestamps       : value 287454020'   "$dum
 has 'option window scale'    "$syn" 'window scale     : 7 (multiply by 128)' "$dump" -q
 has 'tcp without a carrier'  "$syn" 'not verified' "$dump" -q -l tcp
 has 'fixed option length'    "$badsack" 'sack permitted   : malformed' "$dump" -q
+has 'window scale limit'     '04d2 0050 0000 0001 0000 0000 6002 0400 0000 0000 0303 2100' \
+                             'window scale     : 33 (over the limit, 14 is used)' "$dump" -q -l tcp
+
+printf 'udp\n'
+has 'udp shorter than ip'    "$udpshort" 'trailing bytes   : 6, past the UDP length' "$dump" -q -l ip
+has 'udp payload clamped'    "$udpshort" 'payload          : 4 bytes'        "$dump" -q -l ip
+has 'udp longer than ip'     "$udplong" 'length           : 99 (invalid'     "$dump" -q -l ip
+has 'udp shorter than udp'   "$udptiny" 'length           : 3 (invalid'      "$dump" -q -l ip
+has 'udp zero sent as ffff'  "$udpzero" '0x1234 (invalid, expected 0xffff)'  "$dump" -q -l ip
 
 printf 'arp\n'
 has 'arp operation'          "$arp" 'operation        : 1 (request)'       "$dump" -q
 has 'arp sender'             "$arp" 'sender           : aa:bb:cc:dd:ee:ff, 192.168.0.1' "$dump" -q
 has 'broadcast destination'  "$arp" '(broadcast)'                         "$dump" -q
+has 'arp padding'            "$arp 00 00 00 00" 'trailing bytes   : 4, padding' "$dump" -q
+
+printf '802.3\n'
+has '802.3 length'           "$stp" 'this is an 802.3 frame'              "$dump" -q
+has '802.3 padding'          "$stp" 'trailing bytes   : 8, padding'       "$dump" -q
 
 printf 'vlan, ipv6 and icmpv6\n'
 has 'vlan tag'               "$echo6" 'vlan tag         : id 100, priority 1' "$dump" -q
@@ -243,6 +323,13 @@ has 'icmpv6 type'            "$echo6" 'type             : 128 (echo request)' "$
 has 'icmpv6 checksum'        "$echo6" 'checksum         : 0xe378 (valid)'  "$dump" -q
 has 'ipv6 needs a checksum'  "$v6nocsum" 'invalid, IPv6 requires a checksum' "$dump" -q
 has 'ipv6 trailing bytes'    "$padded6" 'trailing bytes   : 6'               "$dump" -q
+lacks 'ipv6 without payload' "$empty6" 'source port'                         "$dump" -q -l ip
+has 'routing header checksum' "$enroute6" 'checksum         : 0xcbdd (valid)' "$dump" -q -l ip
+has 'segment routing checksum' "$segments6" 'checksum         : 0xcbdd (valid)' "$dump" -q -l ip
+has 'finished route checksum' "$arrived6" 'checksum         : 0xcbdd (valid)' "$dump" -q -l ip
+has 'unknown routing type'   "$unknown6" 'checksum         : 0xcbdd (not verified)' "$dump" -q -l ip
+has 'ipv6 first fragment'    "$frag6" 'checksum         : 0x1234 (not verified)' "$dump" -q -l ip
+has 'ipv6 later fragment'    "$rest6" 'offset 16, upper layer header is elsewhere' "$dump" -q -l ip
 
 printf 'malformed input\n'
 has 'short ipv4 header'      '00 11 22 33 44 55 aa bb cc dd ee ff 08 00 45 00 00' \

@@ -36,10 +36,9 @@ static void usage(FILE *out, const char *name) {
 }
 
 /* Reports a header that the buffer cannot hold. */
-static int truncated(unsigned indent, const char *what, size_t have, size_t need) {
+static void truncated(unsigned indent, const char *what, size_t have, size_t need) {
   nu_field(indent, "truncated", "%s needs %zu byte%s, only %zu left", what, need,
            need == 1 ? "" : "s", have);
-  return 0;
 }
 
 static void dump_payload(const uint8_t *data, size_t len, size_t claimed, unsigned indent) {
@@ -97,16 +96,35 @@ static uint32_t pseudo_ipv6(const uint8_t src[16], const uint8_t dst[16], uint8_
   return nu_sum(buf, sizeof(buf), 0);
 }
 
-/* What an upper layer decoder needs to know about the packet carrying it. */
+/* Prints a checksum field and what it is worth. sum covers all the checksum
+ * does, the field itself included, so a correct one folds to zero. */
+static void checksum_field(uint16_t field, uint32_t sum, int udp, unsigned indent) {
+  if (nu_fold(sum) == 0) {
+    nu_field(indent, "checksum", "0x%04x (valid)", field);
+    return;
+  }
+
+  /* Adding the complement takes the field back out of the sum. */
+  uint16_t expected = nu_fold(sum + (uint16_t)~field);
+
+  /* rfc0768 sends a zero as all ones, a zero there means no checksum at all. */
+  if (udp && expected == 0)
+    expected = 0xffff;
+
+  nu_field(indent, "checksum", "0x%04x (invalid, expected 0x%04x)", field, expected);
+}
+
+/* What an upper layer decoder needs to know about the packet carrying it. The
+ * bytes it is handed are already cut to the length that packet announces. */
 typedef struct {
-  int has_pseudo;    /* the pseudo header sum below is usable */
   int ipv6;          /* the packet is IPv6, which has stricter rules */
+  int complete;      /* nothing is missing, neither cut off nor in a fragment */
+  int has_pseudo;    /* the pseudo header sum below is usable */
   uint32_t pseudo;   /* sum of the pseudo header without the length */
-  int complete;      /* the buffer holds every byte the length fields claim */
-  size_t claimed;    /* length the network layer announced */
 } carrier;
 
-static const carrier no_carrier = { 0, 0, 0, 0, 0 };
+/* The tool started at the upper layer, so the buffer is all there is. */
+static const carrier no_carrier = { .complete = 1 };
 
 static void dump_tcp_options(const uint8_t *opt, size_t len, unsigned indent);
 static void dump_upper(uint8_t proto, const uint8_t *data, size_t len, const carrier *from,
@@ -148,16 +166,12 @@ static void dump_tcp(const uint8_t *data, size_t len, const carrier *from, unsig
   nu_field(indent + 1, "flags", "0x%03x (%s)", flags, flag_text);
   nu_field(indent + 1, "window", "%u", be16(data + 14));
 
-  uint16_t checksum = be16(data + 16);
-  if (from->has_pseudo && from->complete) {
-    /* The pseudo header sum still needs the segment length added to it. */
-    uint16_t folded = nu_fold(nu_sum(data, from->claimed,
-                                     from->pseudo + (uint32_t)from->claimed));
-    nu_field(indent + 1, "checksum", "0x%04x (%s)", checksum,
-             folded == 0 ? "valid" : "invalid");
-  } else {
-    nu_field(indent + 1, "checksum", "0x%04x (not verified)", checksum);
-  }
+  /* The pseudo header sum still needs the segment length added to it. */
+  if (from->has_pseudo && from->complete)
+    checksum_field(be16(data + 16), nu_sum(data, len, from->pseudo + (uint32_t)len), 0,
+                   indent + 1);
+  else
+    nu_field(indent + 1, "checksum", "0x%04x (not verified)", be16(data + 16));
 
   if (flags & 0x020)
     nu_field(indent + 1, "urgent pointer", "%u", be16(data + 18));
@@ -177,10 +191,8 @@ static void dump_tcp(const uint8_t *data, size_t len, const carrier *from, unsig
     dump_tcp_options(data + 20, option_len, indent + 2);
   }
 
-  if (len > data_offset) {
-    size_t claimed = from->claimed > data_offset ? from->claimed - data_offset : 0;
-    dump_payload(data + data_offset, len - data_offset, claimed, indent + 1);
-  }
+  if (len > data_offset)
+    dump_payload(data + data_offset, len - data_offset, len - data_offset, indent + 1);
 }
 
 static void dump_tcp_options(const uint8_t *opt, size_t len, unsigned indent) {
@@ -222,9 +234,11 @@ static void dump_tcp_options(const uint8_t *opt, size_t len, unsigned indent) {
         nu_field(indent, "max segment size", "malformed, %zu byte value", value_len);
       break;
     case 3:
-      if (value_len == 1)
-        nu_field(indent, "window scale", "%u (multiply by %u)", value[0],
-                 1u << (value[0] & 0x1f));
+      if (value_len == 1 && value[0] <= 14)
+        nu_field(indent, "window scale", "%u (multiply by %u)", value[0], 1u << value[0]);
+      else if (value_len == 1)
+        /* rfc1323 section 2.3 caps the shift instead of refusing the option. */
+        nu_field(indent, "window scale", "%u (over the limit, 14 is used)", value[0]);
       else
         nu_field(indent, "window scale", "malformed, %zu byte value", value_len);
       break;
@@ -332,10 +346,20 @@ static void dump_udp(const uint8_t *data, size_t len, const carrier *from, unsig
 
   uint16_t total = be16(data + 4);
   uint16_t checksum = be16(data + 6);
+  int sound = total >= 8 && total <= len;   /* the length fits what is there */
+  size_t claimed = total >= 8 ? total : len;
+  const char *remark = "";
+
+  if (total < 8) {
+    remark = " (invalid, the header alone takes 8)";
+  } else if (total > len && from->has_pseudo && from->complete) {
+    remark = " (invalid, the packet ends before that)";
+    claimed = len;
+  }
 
   nu_field(indent + 1, "source port", "%u", be16(data));
   nu_field(indent + 1, "destination port", "%u", be16(data + 2));
-  nu_field(indent + 1, "length", "%u", total);
+  nu_field(indent + 1, "length", "%u%s", total, remark);
 
   if (checksum == 0 && !from->ipv6) {
     /* rfc0768 lets an IPv4 sender skip the checksum. */
@@ -343,16 +367,17 @@ static void dump_udp(const uint8_t *data, size_t len, const carrier *from, unsig
   } else if (checksum == 0) {
     /* rfc2460 section 8.1 requires one over IPv6, zero is not a value. */
     nu_field(indent + 1, "checksum", "0x0000 (invalid, IPv6 requires a checksum)");
-  } else if (from->has_pseudo && from->complete && total >= 8 && total <= len) {
-    uint16_t folded = nu_fold(nu_sum(data, total, from->pseudo + total));
-    nu_field(indent + 1, "checksum", "0x%04x (%s)", checksum,
-             folded == 0 ? "valid" : "invalid");
+  } else if (from->has_pseudo && from->complete && sound) {
+    checksum_field(checksum, nu_sum(data, total, from->pseudo + total), 1, indent + 1);
   } else {
     nu_field(indent + 1, "checksum", "0x%04x (not verified)", checksum);
   }
 
-  size_t claimed = total > 8 ? (size_t)total - 8 : 0;
-  dump_payload(data + 8, len - 8, claimed, indent + 1);
+  /* The packet may carry more than the datagram, that part is not payload. */
+  size_t end = sound ? total : len;
+  if (end < len)
+    nu_field(indent + 1, "trailing bytes", "%zu, past the UDP length", len - end);
+  dump_payload(data + 8, end - 8, claimed - 8, indent + 1);
 }
 
 static const char *icmp4_type_name(uint8_t type) {
@@ -386,13 +411,9 @@ static void dump_icmp4(const uint8_t *data, size_t len, const carrier *from, uns
   nu_field(indent + 1, "type", "%u (%s)", type, icmp4_type_name(type));
   nu_field(indent + 1, "code", "%u", data[1]);
 
-  /* ICMP checksums cover the message only, there is no pseudo header. When
-   * the tool starts at this layer the whole buffer is the message. */
-  int complete = from->has_pseudo ? from->complete && from->claimed <= len : 1;
-  size_t covered = complete && from->has_pseudo ? from->claimed : len;
-  if (complete)
-    nu_field(indent + 1, "checksum", "0x%04x (%s)", be16(data + 2),
-             nu_checksum(data, covered) == 0 ? "valid" : "invalid");
+  /* ICMP checksums cover the message only, there is no pseudo header. */
+  if (from->complete)
+    checksum_field(be16(data + 2), nu_sum(data, len, 0), 0, indent + 1);
   else
     nu_field(indent + 1, "checksum", "0x%04x (not verified)", be16(data + 2));
 
@@ -401,8 +422,7 @@ static void dump_icmp4(const uint8_t *data, size_t len, const carrier *from, uns
     nu_field(indent + 1, "sequence", "%u", be16(data + 6));
   }
 
-  size_t claimed = from->claimed > 8 ? from->claimed - 8 : 0;
-  dump_payload(data + 8, len - 8, claimed, indent + 1);
+  dump_payload(data + 8, len - 8, len - 8, indent + 1);
 }
 
 static void dump_arp(const uint8_t *data, size_t len, unsigned indent) {
@@ -442,6 +462,65 @@ static void dump_arp(const uint8_t *data, size_t len, unsigned indent) {
   } else if (!quiet) {
     nu_hexdump(stdout, data + 8, need - 8, indent + 1);
   }
+
+  if (len > need)
+    nu_field(indent + 1, "trailing bytes", "%zu, padding or another packet", len - need);
+}
+
+/* Cuts what follows a header down to the length that header announces and
+ * returns how much is left. The rest of the buffer is ethernet padding, or
+ * another packet, and must not reach the upper layer. */
+static size_t clamp_payload(size_t captured, size_t announced, unsigned indent) {
+  if (captured > announced)
+    nu_field(indent, "trailing bytes", "%zu, padding or another packet", captured - announced);
+  if (captured < announced)
+    nu_field(indent, "captured", "%zu of %zu payload bytes", captured, announced);
+
+  return captured < announced ? captured : announced;
+}
+
+/* The destination a transport checksum covers. A packet still on its way along
+ * a source route has the next hop in its destination field, the address it is
+ * really for comes last in the loose (131) or strict (137) route option. */
+static const uint8_t *ipv4_final_destination(const uint8_t *header, size_t header_len) {
+  size_t i = 20;
+
+  while (i + 2 < header_len && header[i] != 0) {
+    if (header[i] == 1) {
+      i++;
+      continue;
+    }
+
+    size_t option_len = header[i + 1];
+    if (option_len < 2 || i + option_len > header_len)
+      break;
+
+    /* The pointer moves past the option once the route is used up. */
+    if ((header[i] == 131 || header[i] == 137) && option_len >= 7 &&
+        header[i + 2] <= option_len)
+      return header + i + option_len - 4;
+
+    i += option_len;
+  }
+
+  return header + 16;
+}
+
+/* The same for an IPv6 routing header with segments left, rfc2460 section 8.1.
+ * Returns NULL for a routing type whose layout is not known here. */
+static const uint8_t *ipv6_final_destination(const uint8_t *header, size_t header_len) {
+  if (header_len < 24)
+    return NULL;
+
+  switch (header[2]) {
+  case 0:  /* source route, in travel order */
+  case 2:  /* mobile IPv6, a single home address */
+    return header + header_len - 16;
+  case 4:  /* segment routing, the last segment comes first */
+    return header + 8;
+  default:
+    return NULL;
+  }
 }
 
 static void dump_ipv4(const uint8_t *data, size_t len, unsigned indent) {
@@ -457,8 +536,10 @@ static void dump_ipv4(const uint8_t *data, size_t len, unsigned indent) {
   unsigned offset = (fragment & 0x1fff) * 8u;
   uint8_t proto = data[9];
 
-  nu_field(indent + 1, "version", "%u", data[0] >> 4);
-  nu_field(indent + 1, "header length", "%u byte%s", header_len, header_len == 1 ? "" : "s");
+  nu_field(indent + 1, "version", "%u%s", data[0] >> 4,
+           data[0] >> 4 == 4 ? "" : " (invalid, expected 4)");
+  nu_field(indent + 1, "header length", "%u bytes%s", header_len,
+           header_len < 20 ? " (invalid, at least 20)" : "");
   nu_field(indent + 1, "dscp", "0x%02x", data[1] >> 2);
   nu_field(indent + 1, "ecn", "%u", data[1] & 0x03);
   nu_field(indent + 1, "total length", "%u", total);
@@ -481,42 +562,44 @@ static void dump_ipv4(const uint8_t *data, size_t len, unsigned indent) {
   nu_field(indent + 1, "time to live", "%u", data[8]);
   nu_field(indent + 1, "protocol", "%u (%s)", proto, nu_ip_proto_name(proto));
 
-  if (header_len < 20 || header_len > len) {
+  if (header_len >= 20 && header_len <= len)
+    checksum_field(be16(data + 10), nu_sum(data, header_len, 0), 0, indent + 1);
+  else
     nu_field(indent + 1, "checksum", "0x%04x (not verified)", be16(data + 10));
-    nu_field(indent + 1, "header length", "invalid, stopping here");
-    return;
-  }
-
-  nu_field(indent + 1, "checksum", "0x%04x (%s)", be16(data + 10),
-           nu_checksum(data, header_len) == 0 ? "valid" : "invalid");
   nu_field(indent + 1, "source", "%s", nu_ipv4(data + 12));
   nu_field(indent + 1, "destination", "%s", nu_ipv4(data + 16));
 
+  if (header_len < 20)
+    return;
+  if (header_len > len) {
+    truncated(indent + 1, "the IPv4 header", len, header_len);
+    return;
+  }
+
+  const uint8_t *destination = ipv4_final_destination(data, header_len);
   if (header_len > 20) {
-    nu_field(indent + 1, "options", "%u byte%s", header_len - 20,
-             header_len - 20 == 1 ? "" : "s");
+    nu_field(indent + 1, "options", "%u bytes", header_len - 20);
     if (!quiet)
       nu_hexdump(stdout, data + 20, header_len - 20, indent + 2);
   }
+  if (destination != data + 16)
+    nu_field(indent + 1, "final destination", "%s", nu_ipv4(destination));
 
+  if (total > 0 && total < header_len) {
+    nu_field(indent + 1, "malformed", "the total length ends inside the header");
+    return;
+  }
+
+  /* Segmentation offload leaves a total length of zero in captures taken on
+   * the sending host, which announces nothing to go by. */
   size_t captured = len - header_len;
-  size_t claimed = total > header_len ? (size_t)total - header_len : 0;
-  int announced = claimed > 0;                   /* the header gave a length */
-  int whole = announced && captured >= claimed;  /* nothing is missing */
-  /* Bytes that belong to this packet. The rest of the buffer is ethernet
-   * padding, or a second packet, and is not the upper layer's. */
-  size_t usable = whole ? claimed : captured;
-
-  if (announced && captured > claimed)
-    nu_field(indent + 1, "trailing bytes", "%zu, padding or another packet",
-             captured - claimed);
-  if (announced && captured < claimed)
-    nu_field(indent + 1, "captured", "%zu of %zu payload bytes", captured, claimed);
+  size_t announced = total > 0 ? total - header_len : captured;
+  size_t usable = clamp_payload(captured, announced, indent + 1);
 
   /* Only the first fragment carries a readable upper layer header. */
   if (offset > 0) {
     nu_field(indent + 1, "fragment", "offset %u, upper layer header is elsewhere", offset);
-    dump_payload(data + header_len, usable, claimed, indent + 1);
+    dump_payload(data + header_len, usable, usable, indent + 1);
     return;
   }
 
@@ -527,10 +610,9 @@ static void dump_ipv4(const uint8_t *data, size_t len, unsigned indent) {
     nu_field(indent + 1, "fragment", "first of several, the checksum covers them all");
 
   carrier from = {
+    .complete = total > 0 && usable == announced && !more,
     .has_pseudo = 1,
-    .pseudo = pseudo_ipv4(data + 12, data + 16, proto, 0),
-    .complete = whole && !more,
-    .claimed = usable,
+    .pseudo = pseudo_ipv4(data + 12, destination, proto, 0),
   };
 
   dump_upper(proto, data + header_len, usable, &from, indent + 1);
@@ -547,7 +629,8 @@ static void dump_ipv6(const uint8_t *data, size_t len, unsigned indent) {
   uint16_t payload_len = be16(data + 4);
   uint8_t next = data[6];
 
-  nu_field(indent + 1, "version", "%u", head >> 28);
+  nu_field(indent + 1, "version", "%u%s", head >> 28,
+           head >> 28 == 6 ? "" : " (invalid, expected 6)");
   nu_field(indent + 1, "traffic class", "0x%02x", (head >> 20) & 0xff);
   nu_field(indent + 1, "flow label", "0x%05x", head & 0xfffff);
   nu_field(indent + 1, "payload length", "%u", payload_len);
@@ -556,51 +639,65 @@ static void dump_ipv6(const uint8_t *data, size_t len, unsigned indent) {
   nu_field(indent + 1, "source", "%s", nu_ipv6(data + 8));
   nu_field(indent + 1, "destination", "%s", nu_ipv6(data + 24));
 
-  size_t at = 40;
-  size_t captured = len - at;
-  size_t claimed = payload_len;
+  /* A jumbogram keeps its length in a hop-by-hop option, rfc2675, and leaves
+   * zero here. Without that header zero means there is no payload. */
+  int jumbo = payload_len == 0 && next == 0;
+  size_t captured = len - 40;
+  size_t announced = jumbo ? captured : payload_len;
+  size_t usable = clamp_payload(captured, announced, indent + 1);
+
+  const uint8_t *at = data + 40;
+  const uint8_t *destination = data + 24;
+  int complete = !jumbo && usable == announced;
 
   /* Extension headers that share the "next header, length in eight octet
-   * units" shape of rfc2460 section 4. */
-  while (next == 0 || next == 43 || next == 60) {
-    if (captured < 8) {
-      truncated(indent + 1, "an IPv6 extension header", captured, 8);
+   * units" shape of rfc2460 section 4, and the fragment header, which always
+   * takes eight bytes. */
+  while (next == 0 || next == 43 || next == 44 || next == 60) {
+    size_t ext_len = next == 44 || usable < 2 ? 8 : (at[1] + 1u) * 8u;
+    if (usable < ext_len) {
+      truncated(indent + 1, "an IPv6 extension header", usable, ext_len);
       return;
     }
-    size_t ext_len = (data[at + 1] + 1u) * 8u;
-    nu_field(indent + 1, "extension header", "%u (%s), %zu byte%s", next,
-             nu_ip_proto_name(next), ext_len, ext_len == 1 ? "" : "s");
-    if (captured < ext_len) {
-      truncated(indent + 1, "an IPv6 extension header", captured, ext_len);
-      return;
+    nu_field(indent + 1, "extension header", "%u (%s), %zu bytes", next,
+             nu_ip_proto_name(next), ext_len);
+
+    if (next == 43 && at[3] > 0) {
+      destination = ipv6_final_destination(at, ext_len);
+      nu_field(indent + 1, "final destination", "%s, %u segment%s left",
+               destination ? nu_ipv6(destination) : "unknown", at[3], at[3] == 1 ? "" : "s");
     }
-    next = data[at];
+
+    if (next == 44) {
+      unsigned offset = be16(at + 2) & 0xfff8u;
+      int more = at[3] & 0x01;
+
+      nu_field(indent + 1, "identification", "0x%08x", be32(at + 4));
+      if (offset > 0) {
+        nu_field(indent + 1, "fragment", "offset %u, upper layer header is elsewhere",
+                 offset);
+        dump_payload(at + 8, usable - 8, usable - 8, indent + 1);
+        return;
+      }
+      if (more) {
+        nu_field(indent + 1, "fragment", "first of several, the checksum covers them all");
+        complete = 0;
+      }
+    }
+
+    next = at[0];
     at += ext_len;
-    captured -= ext_len;
-    claimed = claimed > ext_len ? claimed - ext_len : 0;
+    usable -= ext_len;
   }
 
-  /* A payload length of zero means a jumbogram, rfc2675, and then there is no
-   * announced length to clamp the buffer to. */
-  int announced = claimed > 0;
-  int whole = announced && captured >= claimed;
-  size_t usable = whole ? claimed : captured;
-
-  if (announced && captured > claimed)
-    nu_field(indent + 1, "trailing bytes", "%zu, padding or another packet",
-             captured - claimed);
-  if (announced && captured < claimed)
-    nu_field(indent + 1, "captured", "%zu of %zu payload bytes", captured, claimed);
-
   carrier from = {
-    .has_pseudo = 1,
     .ipv6 = 1,
-    .pseudo = pseudo_ipv6(data + 8, data + 24, next, 0),
-    .complete = whole,
-    .claimed = usable,
+    .complete = complete,
+    .has_pseudo = destination != NULL,
+    .pseudo = destination ? pseudo_ipv6(data + 8, destination, next, 0) : 0,
   };
 
-  dump_upper(next, data + at, usable, &from, indent + 1);
+  dump_upper(next, at, usable, &from, indent + 1);
 }
 
 static void dump_icmp6(const uint8_t *data, size_t len, const carrier *from, unsigned indent) {
@@ -629,16 +726,13 @@ static void dump_icmp6(const uint8_t *data, size_t len, const carrier *from, uns
   nu_field(indent + 1, "code", "%u", data[1]);
 
   /* Unlike ICMP for IPv4 this checksum does cover a pseudo header. */
-  if (from->has_pseudo && from->complete) {
-    uint16_t folded = nu_fold(nu_sum(data, from->claimed, from->pseudo + from->claimed));
-    nu_field(indent + 1, "checksum", "0x%04x (%s)", be16(data + 2),
-             folded == 0 ? "valid" : "invalid");
-  } else {
+  if (from->has_pseudo && from->complete)
+    checksum_field(be16(data + 2), nu_sum(data, len, from->pseudo + (uint32_t)len), 0,
+                   indent + 1);
+  else
     nu_field(indent + 1, "checksum", "0x%04x (not verified)", be16(data + 2));
-  }
 
-  size_t claimed = from->claimed > 4 ? from->claimed - 4 : 0;
-  dump_payload(data + 4, len - 4, claimed, indent + 1);
+  dump_payload(data + 4, len - 4, len - 4, indent + 1);
 }
 
 static void dump_upper(uint8_t proto, const uint8_t *data, size_t len, const carrier *from,
@@ -658,7 +752,7 @@ static void dump_upper(uint8_t proto, const uint8_t *data, size_t len, const car
     break;
   default:
     nu_section(indent, "%s", nu_ip_proto_name(proto));
-    dump_payload(data, len, from->claimed, indent + 1);
+    dump_payload(data, len, len, indent + 1);
     break;
   }
 }
@@ -716,8 +810,10 @@ static void dump_ethernet(const uint8_t *data, size_t len, unsigned indent) {
     dump_ipv6(payload, payload_len, indent + 1);
     break;
   default:
-    if (ether_type <= 1500)
+    if (ether_type <= 1500) {
       nu_field(indent + 1, "note", "the field is a length, this is an 802.3 frame");
+      payload_len = clamp_payload(payload_len, ether_type, indent + 1);
+    }
     dump_payload(payload, payload_len, payload_len, indent + 1);
     break;
   }
@@ -747,9 +843,6 @@ static void dump_frame(const uint8_t *data, size_t len, const char *layer) {
   if (!layer)
     layer = starts_at_ip(data, len) ? "ip" : "eth";
 
-  carrier from = no_carrier;
-  from.claimed = len;
-
   if (strcmp(layer, "eth") == 0)
     dump_ethernet(data, len, 0);
   else if (strcmp(layer, "ip") == 0 && data[0] >> 4 == 6)
@@ -757,11 +850,11 @@ static void dump_frame(const uint8_t *data, size_t len, const char *layer) {
   else if (strcmp(layer, "ip") == 0)
     dump_ipv4(data, len, 0);
   else if (strcmp(layer, "tcp") == 0)
-    dump_tcp(data, len, &from, 0);
+    dump_tcp(data, len, &no_carrier, 0);
   else if (strcmp(layer, "udp") == 0)
-    dump_udp(data, len, &from, 0);
+    dump_udp(data, len, &no_carrier, 0);
   else
-    dump_icmp4(data, len, &from, 0);
+    dump_icmp4(data, len, &no_carrier, 0);
 }
 
 int main(int argc, char **argv) {
