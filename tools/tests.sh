@@ -194,6 +194,7 @@ else
   failures=$((failures + 1))
 fi
 exits 'unknown interface'  1 '' "$ifinfo" definitely-not-an-interface
+exits 'one of two unknown' 1 '' "$ifinfo" lo definitely-not-an-interface
 
 printf '\n%s check%s, %s failure%s\n' "$checks" "$([ "$checks" -eq 1 ] || echo s)" \
   "$failures" "$([ "$failures" -eq 1 ] || echo s)"

@@ -25,7 +25,7 @@ static void usage(FILE *out, const char *name) {
           "\n"
           "Prints the interfaces of this host, or only the ones named.\n"
           "\n"
-          "  -x   print just the names an XDP program can attach to,\n"
+          "  -x   print just the names worth attaching an XDP program to,\n"
           "       one per line: up, running and not the loopback\n"
           "  -h   print this help\n",
           name);
@@ -80,12 +80,28 @@ static int attachable(unsigned int flags) {
   return (flags & IFF_UP) && (flags & IFF_RUNNING) && !(flags & IFF_LOOPBACK);
 }
 
+/* Whether two names mean the same interface. An address can carry a label such
+ * as "eth0:1", which getifaddrs() reports as the name. */
+static int same_interface(const char *a, const char *b) {
+  size_t len = strcspn(a, ":");
+
+  return len == strcspn(b, ":") && strncmp(a, b, len) == 0;
+}
+
+/* The first entry of an interface, there is one more for each address. */
+static const struct ifaddrs *find(const struct ifaddrs *list, const char *name) {
+  while (list && !same_interface(list->ifa_name, name))
+    list = list->ifa_next;
+
+  return list;
+}
+
 static int wanted(const char *name, int argc, char **argv, int first) {
   if (first >= argc)
     return 1;
 
   for (int i = first; i < argc; i++) {
-    if (strcmp(name, argv[i]) == 0)
+    if (same_interface(name, argv[i]))
       return 1;
   }
 
@@ -103,17 +119,11 @@ static int mtu_of(int sock, const char *name) {
   return request.ifr_mtu;
 }
 
-static void report(const struct ifaddrs *list, const char *name, int sock) {
-  unsigned int flags = 0;
+static void report(const struct ifaddrs *list, const struct ifaddrs *entry, int sock) {
+  const char *name = entry->ifa_name;
+  unsigned int flags = entry->ifa_flags;
 
   nu_section(0, "%s", name);
-
-  for (const struct ifaddrs *it = list; it; it = it->ifa_next) {
-    if (strcmp(it->ifa_name, name) == 0) {
-      flags = it->ifa_flags;
-      break;
-    }
-  }
 
   unsigned index = if_nametoindex(name);
   if (index > 0)
@@ -127,7 +137,7 @@ static void report(const struct ifaddrs *list, const char *name, int sock) {
   nu_field(1, "xdp target", "%s", attachable(flags) ? "yes" : "no");
 
   for (const struct ifaddrs *it = list; it; it = it->ifa_next) {
-    if (strcmp(it->ifa_name, name) != 0 || !it->ifa_addr)
+    if (!same_interface(it->ifa_name, name) || !it->ifa_addr)
       continue;
 
     switch (it->ifa_addr->sa_family) {
@@ -191,42 +201,30 @@ int main(int argc, char **argv) {
     return 2;
   }
 
+  int status = 0;
+  for (int i = optind; i < argc; i++) {
+    if (!find(list, argv[i])) {
+      fprintf(stderr, "%s: %s: no such interface\n", argv[0], argv[i]);
+      status = 1;
+    }
+  }
+
   /* Only used for the mtu, a failure here costs one field and nothing else. */
   int sock = socket(AF_INET, SOCK_DGRAM, 0);
 
-  /* getifaddrs() reports one entry per address, so the names repeat. */
-  const char *seen[256];
-  size_t seen_count = 0;
-  int found = 0;
-
   for (const struct ifaddrs *it = list; it; it = it->ifa_next) {
-    int duplicate = 0;
-    for (size_t i = 0; i < seen_count; i++)
-      duplicate = duplicate || strcmp(seen[i], it->ifa_name) == 0;
-    if (duplicate)
+    if (find(list, it->ifa_name) != it || !wanted(it->ifa_name, argc, argv, optind))
       continue;
-    if (seen_count < sizeof(seen) / sizeof(seen[0]))
-      seen[seen_count++] = it->ifa_name;
 
-    if (!wanted(it->ifa_name, argc, argv, optind))
-      continue;
-    found = 1;
-
-    if (names_only) {
-      if (attachable(it->ifa_flags))
-        printf("%s\n", it->ifa_name);
-      continue;
-    }
-
-    report(list, it->ifa_name, sock);
+    if (!names_only)
+      report(list, it, sock);
+    else if (attachable(it->ifa_flags))
+      printf("%s\n", it->ifa_name);
   }
-
-  if (!found && optind < argc)
-    fprintf(stderr, "%s: no such interface\n", argv[0]);
 
   if (sock >= 0)
     close(sock);
   freeifaddrs(list);
 
-  return found ? 0 : 1;
+  return status;
 }
