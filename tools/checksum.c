@@ -1,15 +1,13 @@
 /*
  * netchecksum - computes and verifies the internet checksum of RFC 1071.
  *
- * The same one byte at a time algorithm is used by IPv4, ICMP, TCP and UDP,
- * so the tool doubles as a way to check a header that a capture or a hand
- * written test frame carries.
+ * The same sum of 16 bit words is used by IPv4, ICMP, TCP and UDP, so the tool
+ * doubles as a way to check a header that a capture or a hand written test
+ * frame carries.
  */
 #include "netutil.h"
 
-#include <errno.h>
 #include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 
 static void usage(FILE *out, const char *name) {
@@ -66,27 +64,25 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  const char *path = optind < argc ? argv[optind] : NULL;
-
-  uint8_t *buf = malloc(NU_MAX_FRAME);
-  if (!buf) {
-    fprintf(stderr, "%s: out of memory\n", argv[0]);
+  nu_input in;
+  if (nu_open(&in, optind < argc ? argv[optind] : NULL, binary) < 0) {
+    nu_complain(&in, argv[0]);
     return 2;
   }
 
-  ssize_t len = nu_load(path, binary, buf, NU_MAX_FRAME);
-  if (len < 0) {
-    fprintf(stderr, "%s: %s: %s\n", argv[0], path ? path : "standard input",
-            errno == EINVAL ? "input is not valid hex" : strerror(errno));
-    free(buf);
-    return 2;
-  }
-
-  if (len == 0) {
+  static uint8_t buf[NU_MAX_FRAME];
+  ssize_t len = nu_next_frame(&in, buf, sizeof(buf));
+  int more = in.held;
+  if (len < 0)
+    nu_complain(&in, argv[0]);
+  else if (len == 0)
     fprintf(stderr, "%s: empty input\n", argv[0]);
-    free(buf);
+  else if (more)
+    fprintf(stderr, "%s: more than one frame in the input\n", argv[0]);
+  nu_close(&in);
+
+  if (len <= 0 || more)
     return 2;
-  }
 
   uint16_t checksum = nu_fold(nu_sum(buf, (size_t)len, seed));
 
@@ -109,8 +105,6 @@ int main(int argc, char **argv) {
   } else {
     nu_field(0, "checksum", "0x%04x (%u)", checksum, checksum);
   }
-
-  free(buf);
 
   return status;
 }

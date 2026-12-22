@@ -14,9 +14,8 @@
 /* Largest frame the tools accept, big enough for a 9000 byte jumbo frame. */
 #define NU_MAX_FRAME 65536
 
-/* Ceiling on the hex text read for one frame. A frame written as hex needs a
- * handful of characters per byte, so this only stops a runaway stream. */
-#define NU_MAX_TEXT (16 * 1024 * 1024)
+/* Longest line of hex text, room for a whole frame written as "0x45, 0x00". */
+#define NU_MAX_LINE (8 * NU_MAX_FRAME)
 
 /*
  * Internet checksum, RFC 1071.
@@ -35,31 +34,46 @@ uint16_t nu_fold(uint32_t sum);
 uint16_t nu_checksum(const void *data, size_t len);
 
 /*
- * Parses hex bytes out of text. Whitespace and the ':' '-' ',' '.' separators
- * are ignored, as is a '0x' prefix. A '#' or ';' starts a comment, and so
- * does a '|' so that annotated dumps stay readable. A run of four or more hex
- * digits followed by ':' at the start of a line is treated as an offset
- * label, which is what "tcpdump -x" prints.
+ * Input of a tool: raw bytes, or hex text the way people and capture tools
+ * write it.
  *
- * Every run of hex digits must hold an even number of digits. Returns the
- * number of bytes written, or -1 with errno set to EINVAL on malformed input
- * and ENOSPC when out is too small.
+ * Bytes come in runs of an even number of hex digits, set apart by blanks or
+ * by ':' '-' ',' '.', with or without a "0x" in front. '#', ';' and '|' start
+ * a comment.
+ *
+ * A line may start with its offset, either with a ':' behind it as tcpdump and
+ * xxd print it, or followed by two blanks as hexdump -C, wireshark and
+ * nu_hexdump() do. One such line makes the text a dump, and then
+ *
+ *   - every line of bytes needs an offset, and it has to match the bytes before
+ *     it, so a line lost while copying does not go unnoticed,
+ *   - an offset of zero starts the next frame, one text can hold several,
+ *   - the ascii column is skipped, and so is a line that is not hex, such as
+ *     the summary tcpdump prints above each packet.
  */
-ssize_t nu_parse_hex(const char *text, size_t text_len, uint8_t *out, size_t out_len);
+typedef struct {
+  const char *name;      /* the path, or "standard input" */
+  char problem[96];      /* why the last call failed */
+  size_t line_number;    /* the line it failed on, 0 when it is not about one */
+  FILE *fp;
+  int binary;
+  int labelled;          /* the text turned out to be a dump */
+  int held;              /* line belongs to the next frame, still unread */
+  char *line;
+  size_t line_len;
+} nu_input;
 
-/*
- * Reads a whole buffer from path, or from standard input when path is NULL or
- * "-". With binary set the bytes are taken as they are, otherwise they are
- * parsed as hex text. Returns the byte count, or -1 with errno set the way
- * the two readers below set it.
- */
-ssize_t nu_load(const char *path, int binary, uint8_t *out, size_t out_len);
+/* Opens path, or standard input when path is NULL or "-". Returns 0, or -1
+ * with the problem set. There is nothing to close after a failure. */
+int nu_open(nu_input *in, const char *path, int binary);
+void nu_close(nu_input *in);
 
-/* Reads a whole stream. Returns the byte count, or -1 with errno set. */
-ssize_t nu_read_binary(FILE *fp, uint8_t *out, size_t out_len);
+/* Reads the next frame, raw input is always a single one. Returns its length,
+ * 0 when there are no more, or -1 with the problem set. */
+ssize_t nu_next_frame(nu_input *in, uint8_t *out, size_t out_len);
 
-/* Reads a whole stream as hex text and parses it with nu_parse_hex(). */
-ssize_t nu_read_hex(FILE *fp, uint8_t *out, size_t out_len);
+/* Prints the problem to standard error as "tool: input:line: problem". */
+void nu_complain(const nu_input *in, const char *tool);
 
 /* Classic 16 bytes per line dump with an ascii column. */
 void nu_hexdump(FILE *out, const uint8_t *data, size_t len, unsigned indent);

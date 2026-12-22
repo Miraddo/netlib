@@ -58,6 +58,33 @@ padded6='00 11 22 33 44 55 aa bb cc dd ee ff 86 dd 60 00 00 00 00 0c 11 40 20 01
          b8 00 00 00 00 00 00 00 00 00 00 00 01 20 01 0d b8 00 00 00 00 00 00 00 00
          00 00 00 02 13 88 00 35 00 0c cb dd 61 62 63 64 00 00 00 00 00 00'
 
+# Two packets the way "tcpdump -X" prints them, one with an option that "-vv"
+# dumps by itself, and the first packet again the way hexdump -C and wireshark
+# do. The ascii columns hold hex digits on purpose.
+tcpdump='IP 192.168.0.1.5000 > 192.168.0.199.53: domain [length 10 < 12] (invalid)
+	0x0000:  4500 0026 0001 0000 4011 f8ad c0a8 0001  E..&....@.......
+	0x0010:  c0a8 00c7 1388 0035 0012 4867 6669 7273  .......5..Hgfirs
+	0x0020:  7420 6f6e 6521                           t.one!
+IP 192.168.0.1.5000 > 192.168.0.199.53: domain [length 6 < 12] (invalid)
+	0x0000:  4500 0022 0002 0000 4011 f8b0 c0a8 0001  E.."....@.......
+	0x0010:  c0a8 00c7 1388 0035 000e 24c3 7365 636f  .......5..$.seco
+	0x0020:  6e64                                     nd'
+verbose='IP6 (hlim 255, next-header ICMPv6 (58) payload length: 32) fe80::1 > ff02::1: [icmp6 sum ok] ICMP6, neighbor solicitation, length 32, who has fe80::2
+	  source link-address option (1), length 8 (1): aa:bb:cc:dd:ee:ff
+	    0x0000:  aabb ccdd eeff
+	0x0000:  6000 0000 0020 3aff fe80 0000 0000 0000
+	0x0010:  0000 0000 0000 0001 ff02 0000 0000 0000
+	0x0020:  0000 0000 0000 0001 8700 1502 0000 0000
+	0x0030:  fe80 0000 0000 0000 0000 0000 0000 0002
+	0x0040:  0101 aabb ccdd eeff'
+hexdump='00000000  45 00 00 26 00 01 00 00  40 11 f8 ad c0 a8 00 01  |E..&....@.......|
+00000010  c0 a8 00 c7 13 88 00 35  00 12 48 67 66 69 72 73  |.......5..Hgfirs|
+00000020  74 20 6f 6e 65 21                                 |t one!|
+00000026'
+wireshark='0000   45 00 00 26 00 01 00 00 40 11 f8 ad c0 a8 00 01   E..&....@.......
+0010   c0 a8 00 c7 13 88 00 35 00 12 48 67 66 69 72 73   .......5..Hgfirs
+0020   74 20 6f 6e 65 21                                 t one!'
+
 # The ipv4 header of rfc1071 section 3, with and without its checksum.
 rfc1071_zeroed='4500 0073 0000 4000 4011 0000 c0a8 0001 c0a8 00c7'
 rfc1071_full='4500 0073 0000 4000 4011 b861 c0a8 0001 c0a8 00c7'
@@ -79,6 +106,29 @@ has() {
     printf 'FAIL  %s\n      wanted: %s\n' "$name" "$expected"
     printf '%s\n' "$output" | sed 's/^/      /'
     failures=$((failures + 1))
+    ;;
+  esac
+}
+
+# lacks <name> <input> <unwanted text> <command...>
+# The command has to succeed, an error message would lack the text as well.
+lacks() {
+  name=$1
+  input=$2
+  unwanted=$3
+  shift 3
+
+  checks=$((checks + 1))
+  output=$(printf '%s\n' "$input" | "$@" 2>&1)
+  status=$?
+  case $status:$output in
+  *"$unwanted"* | [!0]*)
+    printf 'FAIL  %s\n      not wanted: %s, exit status %s\n' "$name" "$unwanted" "$status"
+    printf '%s\n' "$output" | sed 's/^/      /'
+    failures=$((failures + 1))
+    ;;
+  *)
+    printf 'ok    %s\n' "$name"
     ;;
   esac
 }
@@ -115,9 +165,8 @@ has 'corrupt header'         "$rfc1071_zeroed" 'verify           : invalid' "$ch
 exits 'verify exit status'  1 "$rfc1071_zeroed" "$checksum" -c
 exits 'valid exit status'   0 "$rfc1071_full"   "$checksum" -c
 has 'seeded sum'             '01 02 03'        'seed             : 0x00000001' "$checksum" -s 1
-has 'offset labels ignored'  '0x0000:  4500 0073 0000 4000
-0x0010:  4011 0000 c0a8 0001
-0x0020:  c0a8 00c7'                            'checksum         : 0xb861' "$checksum"
+has 'large seed folds'       '01 02 03'        'checksum         : 0xfbfd' "$checksum" -s 0xffffffff
+has 'one frame at a time'    "$tcpdump"        'more than one frame'       "$checksum"
 has 'comments ignored'       '4500 0073 # total length 115
 0000 4000 4011 0000 ; identification and flags
 c0a8 0001 c0a8 00c7'                           'checksum         : 0xb861' "$checksum"
@@ -139,6 +188,26 @@ else
   failures=$((failures + 1))
 fi
 exits 'bad input exit status' 2 'zz'            "$checksum"
+
+printf 'dump formats\n'
+has 'tcpdump summary skipped' "$tcpdump"        'payload          : 10 bytes' "$dump" -q
+has 'tcpdump second packet'  "$tcpdump"        'payload          : 6 bytes'  "$dump" -q
+lacks 'ascii is not data'    "$tcpdump"        'trailing bytes'   "$dump" -q
+has 'ip header recognised'   "$tcpdump"        'checksum         : 0x4867 (valid)' "$dump" -q
+lacks 'no ethernet assumed'  "$tcpdump"        'Ethernet'         "$dump" -q
+has 'layer can be forced'    "$tcpdump"        'Ethernet II'      "$dump" -q -l eth
+has 'tcpdump -vv'            "$verbose"        'length           : 72 bytes' "$checksum"
+has 'hexdump -C'             "$hexdump"        'length           : 38 bytes' "$checksum"
+has 'wireshark'              "$wireshark"      'length           : 38 bytes' "$checksum"
+has 'own dump reads back'    "$(printf '%s' "$syn" | "$checksum" -v)" \
+                                               'length           : 74 bytes' "$checksum"
+has 'colons without blanks'  '0011:2233:4455'  'length           : 6 bytes' "$checksum"
+has 'lost line noticed'      '0x0000:  4500 0073 0000 4000
+0x0010:  c0a8 00c7'                            'input:2: offset 0x0010 where 0x0008' "$checksum"
+has 'label missing'          '0x0000:  4500 0073
+0000 4000'                                     'input:2: bytes without an offset' "$checksum"
+has 'error names the line'   '4500 0073 # fine
+0000 4g00'                                     'input:2: not valid hex' "$checksum"
 
 printf 'ethernet and ipv4\n'
 has 'ethernet source'        "$syn" 'source           : aa:bb:cc:dd:ee:ff' "$dump" -q

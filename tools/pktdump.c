@@ -1,5 +1,5 @@
 /*
- * netdump - decodes a single frame or packet given as hex text or raw bytes.
+ * netdump - decodes frames or packets given as hex text or raw bytes.
  *
  * The decoder reads every field by offset instead of casting kernel structs
  * over the buffer, which keeps it independent of the host byte order and of
@@ -14,8 +14,6 @@
  */
 #include "netutil.h"
 
-#include <errno.h>
-#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -25,13 +23,13 @@ static void usage(FILE *out, const char *name) {
   fprintf(out,
           "usage: %s [-b] [-q] [-l layer] [-h] [file]\n"
           "\n"
-          "Decodes one frame or packet and prints its headers.\n"
+          "Decodes frames or packets and prints their headers.\n"
           "Without a file the bytes are read from standard input as hex text,\n"
-          "so \"tcpdump -x\" output and hand written frames both work.\n"
+          "either written by hand or the output of \"tcpdump -x\" or \"-xx\".\n"
           "\n"
-          "  -b         read raw binary instead of hex text\n"
+          "  -b         read one raw binary frame instead of hex text\n"
           "  -l layer   first header in the buffer: eth, ip, tcp, udp, icmp\n"
-          "             (default eth)\n"
+          "             (default eth, or ip when a valid IP header comes first)\n"
           "  -q         do not dump the payload bytes\n"
           "  -h         print this help\n",
           name);
@@ -725,8 +723,49 @@ static void dump_ethernet(const uint8_t *data, size_t len, unsigned indent) {
   }
 }
 
+/* Whether the bytes start with an IP header rather than an ethernet one, which
+ * is what "tcpdump -x" prints. An IPv4 header proves itself by its checksum.
+ * IPv6 has none, and a sending host may leave the IPv4 one to the network card.
+ * The length has to match then, and there must not be a known ethertype where
+ * an ethernet header would have it. */
+static int starts_at_ip(const uint8_t *data, size_t len) {
+  unsigned version = data[0] >> 4;
+  size_t header_len = version == 4 ? (data[0] & 0x0f) * 4u : 40;
+
+  if ((version != 4 && version != 6) || header_len < 20 || header_len > len)
+    return 0;
+  if (version == 4 && nu_checksum(data, header_len) == 0)
+    return 1;
+
+  size_t total = version == 4 ? be16(data + 2) : 40u + be16(data + 4);
+  return total == len && strcmp(nu_ether_type_name(be16(data + 12)), "unknown") == 0;
+}
+
+static void dump_frame(const uint8_t *data, size_t len, const char *layer) {
+  nu_field(0, "frame length", "%zu byte%s", len, len == 1 ? "" : "s");
+
+  if (!layer)
+    layer = starts_at_ip(data, len) ? "ip" : "eth";
+
+  carrier from = no_carrier;
+  from.claimed = len;
+
+  if (strcmp(layer, "eth") == 0)
+    dump_ethernet(data, len, 0);
+  else if (strcmp(layer, "ip") == 0 && data[0] >> 4 == 6)
+    dump_ipv6(data, len, 0);
+  else if (strcmp(layer, "ip") == 0)
+    dump_ipv4(data, len, 0);
+  else if (strcmp(layer, "tcp") == 0)
+    dump_tcp(data, len, &from, 0);
+  else if (strcmp(layer, "udp") == 0)
+    dump_udp(data, len, &from, 0);
+  else
+    dump_icmp4(data, len, &from, 0);
+}
+
 int main(int argc, char **argv) {
-  const char *layer = "eth";
+  const char *layer = NULL;
   int binary = 0, opt;
 
   while ((opt = getopt(argc, argv, "bql:h")) != -1) {
@@ -754,59 +793,32 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  if (strcmp(layer, "eth") != 0 && strcmp(layer, "ip") != 0 && strcmp(layer, "tcp") != 0 &&
-      strcmp(layer, "udp") != 0 && strcmp(layer, "icmp") != 0) {
+  if (layer && strcmp(layer, "eth") != 0 && strcmp(layer, "ip") != 0 &&
+      strcmp(layer, "tcp") != 0 && strcmp(layer, "udp") != 0 && strcmp(layer, "icmp") != 0) {
     fprintf(stderr, "%s: unknown layer '%s'\n", argv[0], layer);
     return 2;
   }
 
-  const char *path = optind < argc ? argv[optind] : NULL;
-
-  uint8_t *buf = malloc(NU_MAX_FRAME);
-  if (!buf) {
-    fprintf(stderr, "%s: out of memory\n", argv[0]);
+  nu_input in;
+  if (nu_open(&in, optind < argc ? argv[optind] : NULL, binary) < 0) {
+    nu_complain(&in, argv[0]);
     return 2;
   }
 
-  ssize_t len = nu_load(path, binary, buf, NU_MAX_FRAME);
-  if (len < 0) {
-    fprintf(stderr, "%s: %s: %s\n", argv[0], path ? path : "standard input",
-            errno == EINVAL ? "input is not valid hex" : strerror(errno));
-    free(buf);
-    return 2;
+  static uint8_t buf[NU_MAX_FRAME];
+  size_t frames = 0;
+  ssize_t len;
+  while ((len = nu_next_frame(&in, buf, sizeof(buf))) > 0) {
+    if (frames++ > 0)
+      putchar('\n');
+    dump_frame(buf, (size_t)len, layer);
   }
 
-  if (len == 0) {
+  if (len < 0)
+    nu_complain(&in, argv[0]);
+  else if (frames == 0)
     fprintf(stderr, "%s: empty input\n", argv[0]);
-    free(buf);
-    return 2;
-  }
+  nu_close(&in);
 
-  nu_field(0, "frame length", "%zd byte%s", len, len == 1 ? "" : "s");
-
-  if (strcmp(layer, "eth") == 0) {
-    dump_ethernet(buf, (size_t)len, 0);
-  } else if (strcmp(layer, "ip") == 0) {
-    /* The version nibble tells the two network layers apart. */
-    if ((buf[0] >> 4) == 6)
-      dump_ipv6(buf, (size_t)len, 0);
-    else
-      dump_ipv4(buf, (size_t)len, 0);
-  } else if (strcmp(layer, "tcp") == 0) {
-    carrier from = no_carrier;
-    from.claimed = (size_t)len;
-    dump_tcp(buf, (size_t)len, &from, 0);
-  } else if (strcmp(layer, "udp") == 0) {
-    carrier from = no_carrier;
-    from.claimed = (size_t)len;
-    dump_udp(buf, (size_t)len, &from, 0);
-  } else {
-    carrier from = no_carrier;
-    from.claimed = (size_t)len;
-    dump_icmp4(buf, (size_t)len, &from, 0);
-  }
-
-  free(buf);
-
-  return 0;
+  return len < 0 || frames == 0 ? 2 : 0;
 }
