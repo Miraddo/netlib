@@ -2,6 +2,7 @@
 #include <linux/if_ether.h>
 #include <linux/ip.h>
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
 
 SEC("xdp")
 
@@ -19,8 +20,8 @@ int detector(struct xdp_md *ctx) {
     if (eth->h_proto == __constant_htons(ETH_P_IP)) {
         bpf_printk("detector: IP packet detected\n");
     } else {
-        // Log non-IP packets along with the EtherType
-        bpf_printk("detector: non-IP packet detected, EtherType=0x%04x\n", eth->h_proto);
+        // Log non-IP packets along with the EtherType, which is big endian in the frame
+        bpf_printk("detector: non-IP packet detected, EtherType=0x%04x\n", bpf_ntohs(eth->h_proto));
     }
     return XDP_PASS;
 }
