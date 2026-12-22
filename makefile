@@ -3,11 +3,14 @@
 # "make" builds the user space tools in build/, "make test" checks them and
 # "make run" builds the xdp detector and attaches it, which needs root.
 
-CC ?= gcc
 CLANG ?= clang
 CFLAGS ?= -std=gnu11 -O2 -Wall -Wextra
-BPF_CFLAGS ?= -O2 -Wall -target bpf
-BUILD ?= build
+# Debian and Ubuntu keep asm/types.h in a directory the bpf target does not
+# search, elsewhere the path does not exist and is ignored.
+BPF_CFLAGS ?= -O2 -Wall -target bpf -idirafter /usr/include/$(shell uname -m)-linux-gnu
+# Not "?=", clean removes this directory and must not take it from the
+# environment. "make BUILD=out" still works.
+BUILD := build
 
 TOOLS := $(BUILD)/netchecksum $(BUILD)/netdump $(BUILD)/netifinfo
 NETUTIL := tools/netutil.c tools/netutil.h
