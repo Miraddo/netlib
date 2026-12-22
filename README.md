@@ -135,7 +135,8 @@ belongs in the hard coded array of `detector/loader.c`.
 ## Detector
 
 An XDP program that logs whether a frame carries IPv4. Building it needs
-clang, libbpf and its headers, and attaching it needs root.
+clang, libbpf and its headers, and attaching it needs root and Linux 5.9 or
+newer. Ctrl+C ends the loader, and the program is detached with it.
 
 ```sh
 make detector   # builds detector.bpf.o and loader

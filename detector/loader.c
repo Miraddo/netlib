@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <errno.h>
 #include <bpf/libbpf.h>
 #include <linux/if_link.h>
@@ -11,7 +12,7 @@ int main() {
   const char *ifaces[] = { "eth0", "wlp1s0" };
   int num_ifaces = 2;
   struct bpf_object *obj;
-  int prog_fd, err;
+  int err, attached = 0;
 
   obj = bpf_object__open_file("detector.bpf.o", NULL);
   if (!obj) {
@@ -34,25 +35,30 @@ int main() {
     return 1;
   }
 
-  prog_fd = bpf_program__fd(prog);
-  if (prog_fd < 0) {
-    fprintf(stderr, "Error getting program FD\n");
-    return 1;
-  }
-
-  // Attach the XDP program to each interface.
+  // Attach the XDP program to each interface. The links belong to this process,
+  // so the kernel detaches the program when the loader ends, in whatever way.
   for (int i = 0; i < num_ifaces; i++) {
     int ifindex = if_nametoindex(ifaces[i]);
     if (ifindex == 0) {
       fprintf(stderr, "Interface %s not found\n", ifaces[i]);
       continue;
     }
-    err = bpf_xdp_attach(ifindex, prog_fd, 0, NULL);
-    if (err < 0) {
-      fprintf(stderr, "Error attaching to %s\n", ifaces[i]);
-    } else {
-      printf("Successfully attached to %s\n", ifaces[i]);
+    struct bpf_link *link = bpf_program__attach_xdp(prog, ifindex);
+    if (!link) {
+      err = errno;
+      fprintf(stderr, "Error attaching to %s: %s\n", ifaces[i], strerror(err));
+      if (err == EBUSY)
+        fprintf(stderr, "It already has an XDP program. One that was left behind "
+                "is removed by \"ip link set dev %s xdp off\".\n", ifaces[i]);
+      continue;
     }
+    printf("Successfully attached to %s\n", ifaces[i]);
+    attached++;
+  }
+
+  if (attached == 0) {
+    fprintf(stderr, "Not attached to any interface\n");
+    return 1;
   }
 
   printf("Running... Press Ctrl+C to exit.\n");
